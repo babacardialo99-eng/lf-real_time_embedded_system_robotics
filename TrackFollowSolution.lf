@@ -1,0 +1,187 @@
+target C {
+  platform: {
+    name: "rp2040",
+    board: "pololu_3pi_2040_robot"
+  },
+  single-threaded: true
+}
+// Line to read the five sensors.
+// Motors to control the two wheels.
+// Display to show LEFT, RIGHT, or STRAIGHT.
+import Line, Motors, Display from <pololu-3pi-c>
+
+preamble {=
+  #include <math.h>  // needed for fabsf()
+=}
+
+// add robot paramethers:
+main reactor (
+  calibration_time: time = 10 s,    //
+  sample_period: time    = 50 ms,   // program reads  the 5 sensors every 50 ms
+  base_power: float      = 0.10,    // Normal forward motor power.
+  black_threshold: int   = 500,     // A reading above this value represents the black track.
+
+  // Determines how strongly the robot turns.
+  turn_gain: float = 0.04
+) {
+    // hardware reactor instance
+  line    = new Line()
+  motors  = new Motors()
+  display = new Display()
+
+  // request a sensor reading for every 50 millisec
+  timer read(0, sample_period)
+
+  // Fires once when the 10-second calibration period finishes.
+  timer end_calibration(calibration_time)
+
+  state calibration_done: bool = false
+  state lost_count: int = 0 // Counts how many consecutive readings could not find the line.
+  state last_error: float = 0.0  // Remembers which side the line was last seen on.
+
+  reaction (startup) ->
+  line.calibrate,
+   motors.left_power,
+   motors.right_power,
+  display.line0,
+  display.line1 {=
+    lf_set(line.calibrate, true);
+    lf_set(motors.left_power, 0.0f);  // set left motor  to 0
+    lf_set(motors.right_power, 0.0f); // set right motor to 0
+    lf_set(display.line0, "CALIBRATING");
+    lf_set(display.line1, "Move light/dark");
+  =}
+
+ reaction (read) -> line.trigger {=
+    lf_set(line.trigger, true);
+
+    =}
+  // reaction to end the calibration:
+  reaction(end_calibration)
+  -> line.calibrate, display.line0, display.line1, motors.left_power, motors.right_power {=
+    lf_set(line.calibrate, false);
+    self->calibration_done = true;
+
+    // set the left and right motors to the base power
+    lf_set(motors.left_power, self->base_power);
+    lf_set(motors.right_power, self->base_power);
+
+    lf_set(display.line0, "Driving forward");
+    lf_set(display.line1, "");
+    =}
+
+  // Runs whenever the Line reactor produces five new sensor readings.
+  reaction(line.reflect)
+      -> motors.left_power,
+         motors.right_power,
+         display.line0 {=
+
+    // Do not move while the sensors are being calibrated.
+    if (!self->calibration_done) {
+      return;
+    }
+
+    // Copy the five calibrated sensor readings.
+    // Sensor 0 is leftmost; sensor 4 is rightmost.
+    float sensor0 = (float) line.reflect->value[0];
+    float sensor1 = (float) line.reflect->value[1];
+    float sensor2 = (float) line.reflect->value[2];
+    float sensor3 = (float) line.reflect->value[3];
+    float sensor4 = (float) line.reflect->value[4];
+
+    // Find the largest sensor reading.
+    // A high reading means that a sensor sees the dark track.
+    float maximum = sensor0;
+
+    if (sensor1 > maximum) maximum = sensor1;
+    if (sensor2 > maximum) maximum = sensor2;
+    if (sensor3 > maximum) maximum = sensor3;
+    if (sensor4 > maximum) maximum = sensor4;
+
+    // Check whether at least one sensor can see the black track.
+    bool line_found = maximum >= self->black_threshold;
+
+    if (!line_found) {
+      // The line is temporarily outside all five sensors.
+      self->lost_count++;
+
+      if (self->lost_count < 10) {
+        // Search in the direction where the line was last detected.
+        if (self->last_error < 0.0f) {
+          // The line was last seen on the left, so turn left.
+          lf_set(motors.left_power, 0.02f);
+          lf_set(motors.right_power, self->base_power);
+          lf_set(display.line0, "SEARCH LEFT");
+        } else {
+          // The line was last seen on the right, so turn right.
+          lf_set(motors.left_power, self->base_power);
+          lf_set(motors.right_power, 0.02f);
+          lf_set(display.line0, "SEARCH RIGHT");
+        }
+      } else {
+        // The line has been missing for several readings.
+        // Assume the robot has reached the end of the track.
+        lf_set(motors.left_power, 0.0f);
+        lf_set(motors.right_power, 0.0f);
+        lf_set(display.line0, "STOPPED");
+      }
+
+      return;
+    }
+
+    // The line is visible again.
+    self->lost_count = 0;
+
+    // Add all sensor readings.
+    float total =
+        sensor0 + sensor1 + sensor2 + sensor3 + sensor4;
+
+    // Assign a position to each sensor:
+    //
+    // Sensor:       0     1     2     3     4
+    // Position:    -2    -1     0    +1    +2
+    //
+    // This produces a negative result when the line is toward the left
+    // and a positive result when the line is toward the right.
+    float weighted_position =
+        (-2.0f * sensor0) +
+        (-1.0f * sensor1) +
+        ( 0.0f * sensor2) +
+        ( 1.0f * sensor3) +
+        ( 2.0f * sensor4);
+
+    // Calculate how far the line is from the center sensor.
+    float error = weighted_position / total;
+
+    // Remember the error in case the robot temporarily loses the line.
+       self->last_error = error;
+
+    // Convert the line-position error into a steering correction.
+    float correction = self->turn_gain * error;
+
+    // If the line is on the right, make the left wheel faster.
+    // If the line is on the left, make the right wheel faster.
+    float left_power  = self->base_power + correction;
+    float right_power = self->base_power - correction;
+
+    // Keep motor commands within a safe range.
+    if (left_power > 0.25f) left_power = 0.25f;
+    if (left_power < 0.0f)  left_power = 0.0f;
+
+    if (right_power > 0.25f) right_power = 0.25f;
+    if (right_power < 0.0f)  right_power = 0.0f;
+
+    // Send the calculated power to both motors.
+    lf_set(motors.left_power, left_power);
+    lf_set(motors.right_power, right_power);
+
+    // Show the direction the robot is attempting to move.
+    if (error < -0.25f) {
+      lf_set(display.line0, "LEFT");
+    } else if (error > 0.25f) {
+      lf_set(display.line0, "RIGHT");
+    } else {
+      lf_set(display.line0, "STRAIGHT");
+    }
+  =}
+}
